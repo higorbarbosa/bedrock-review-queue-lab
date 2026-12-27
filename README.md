@@ -59,17 +59,17 @@ aws cloudformation wait stack-create-complete --stack-name "$STACK"
 
 Go to **CloudFormation → Stacks**, filter by the stack name, and check for **CREATE_COMPLETE**. Open **Resources** and locate **Handler**, **Inbox**, **Failed** and **Jobs**. Your stack name will have an additional numeric suffix.
 
-![CloudFormation Resources shows the function, queues and event source mapping created for the lab.](images/resources.jpg)
+[![CloudFormation Resources shows the function, queues and event source mapping created for the lab.](images/resources.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/resources.png)
 
 ### 3. Verify the Integration Before Testing
 
 Choose the physical ID of **Handler** to open Lambda. In **Function overview**, check that both API Gateway and SQS appear on the left.
 
-![Lambda shows API Gateway and SQS as triggers for the same function.](images/triggers.jpg)
+[![Lambda shows API Gateway and SQS as triggers for the same function.](images/triggers.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/triggers.png)
 
 Choose **Configuration → Triggers**, expand **Details** for the SQS trigger, and check **Batch size** and **Maximum concurrency**.
 
-![The enabled SQS trigger has a batch size of 1 and a maximum concurrency of 2.](images/mapping.jpg)
+[![The enabled SQS trigger has a batch size of 1 and a maximum concurrency of 2.](images/mapping.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/mapping.png)
 
 With a batch size of **1**, a failed review returns to the queue on its own. Maximum concurrency **2** allows this mapping to invoke up to two workers at a time. The limit applies to the SQS trigger. Requests to the synchronous endpoint can still invoke the function separately.
 
@@ -85,7 +85,7 @@ python3 measure.py compare --stack "$STACK"
 
 The client submits a review about a pair of headphones to the synchronous endpoint first. It then submits the same review to the queued endpoint and uses the returned job ID to look up the summary. Repeat the command to see how the timings change after the first invocation.
 
-![CloudShell shows the synchronous summary, the queued job ID and the summary returned by the status route.](images/compare.jpg)
+[![CloudShell shows the synchronous summary, the queued job ID and the summary returned by the status route.](images/compare.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/compare.png)
 
 ### 5. Compare Acceptance and Completion Times
 
@@ -93,10 +93,10 @@ The synchronous timer stops when the client receives the summary. The acknowledg
 
 | Request | Time to first response | Time to observed summary | First response body |
 | --- | ---: | ---: | --- |
-| Synchronous | 270 ms | 270 ms | Review summary |
-| Queued | 109 ms | 676 ms | Job ID |
+| Synchronous | 993 ms | 993 ms | Review summary |
+| Queued | 133 ms | 884 ms | Job ID |
 
-**Look at the queued request.** The customer could leave the page **161 ms earlier**, yet the support team saw the summary **406 ms later**. A dashboard that only tracks POST latency would miss the extra wait. These timings come from one CloudShell run. The model may finish between polls.
+**Look at the queued request.** The customer could leave the page **860 ms earlier**, and the client observed the summary **109 ms earlier** than on the synchronous call. The 133 ms receipt alone tells you nothing about when the summary was ready. These timings come from one CloudShell run. The model may finish between polls.
 
 To see what happens when several reviews arrive close together, run the following command. It sends one deliberate failure directly to SQS, then submits 19 valid reviews through API Gateway in quick succession. Save the failure ID and keep `last-burst.json` until you finish the next check.
 
@@ -104,19 +104,19 @@ To see what happens when several reviews arrive close together, run the followin
 python3 measure.py burst --stack "$STACK"
 ```
 
-![CloudShell shows 19 accepted reviews, a 1.15-second submission window and 19 completed summaries.](images/completed.jpg)
+[![CloudShell shows 19 accepted reviews, a 1.08-second submission window and 19 completed summaries.](images/completed.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/completed.png)
 
-In this run, the client received acknowledgements in **60 ms** on average. It observed the completed summaries in **5,732 ms** on average. The client starts checking results after the last submission and reads the IDs in sequence. The measurements include that delay.
+In this run, the client received acknowledgements in **57 ms** on average. It observed the completed summaries in **5,649 ms** on average. The client starts checking results after the last submission and reads the IDs in sequence. The measurements include that delay.
 
 Open **Amazon SQS → Queues**, filter by your stack name, and refresh the list. Compare **Messages available** with **Messages in flight**.
 
-![The SQS console shows the source queue and the dead-letter queue filtered by stack name.](images/queues.jpg)
+[![The SQS console shows the source queue and the dead-letter queue filtered by stack name.](images/queues.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/queues.png)
 
-At **11/19**, the source queue reported approximately zero visible messages. Eight summaries were still missing from the client’s results. A worker can hold a message while it processes it, and the client may have another poll to make. SQS counts are approximate.
+At **3/19**, the source queue reported approximately zero visible messages. Sixteen summaries were still missing from the client’s results. A worker can hold a message while it processes it, and the client may have another poll to make. SQS counts are approximate.
 
 Open **DynamoDB → Tables**, select the **Jobs** table for your stack, and choose **Explore table items → Scan → Run**. Look for the job ID from step 4. The application reads one item by key. The console scan lets you compare several summaries from the same run.
 
-![DynamoDB shows a completed job with its ID, status and summary.](images/jobs.jpg)
+[![DynamoDB shows a completed job with its ID, status and summary.](images/jobs.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/jobs.png)
 
 To find the failed review, run the following command from the same directory.
 
@@ -126,9 +126,9 @@ python3 measure.py dlq --stack "$STACK"
 
 The worker raises an exception on `LAB_FAIL` before invoking Bedrock. The source queue hides the message for **90 seconds** after each receive. With **maxReceiveCount** set to **3**, allow about five minutes for redrive. Run the command again if the first check ends too soon.
 
-![CloudShell confirms the failed job ID in the dead-letter queue after the first check ended too early.](images/dlq.jpg)
+[![CloudShell confirms the failed job ID in the dead-letter queue by matching it to the injected failure.](images/dlq.png)](https://raw.githubusercontent.com/higorbarbosa/bedrock-review-queue-lab/main/images/dlq.png)
 
-**Compare the two job IDs.** The DLQ already contained messages from earlier tests. The matching ID confirmed which review failed while all 19 valid reviews completed. The script reads messages without deleting them. A successful lookup in DynamoDB returns `DONE`. A missing item alone cannot tell you whether the job is waiting, failed or unknown.
+**Compare the two job IDs.** The Failed queue held one message. The matching ID confirmed which review failed while all 19 valid reviews completed. The script reads messages without deleting them. A successful lookup in DynamoDB returns `DONE`. A missing item alone cannot tell you whether the job is waiting, failed or unknown.
 
 ### 6. Troubleshoot the Results
 
