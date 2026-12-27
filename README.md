@@ -10,7 +10,14 @@ How much sooner can a customer leave the page if the store queues a review for p
 
 ![AWS CloudShell sends signed requests through API Gateway to Lambda. The queued path uses SQS, Amazon Bedrock and DynamoDB, with a separate dead-letter queue for failed reviews.](images/architecture.png)
 
-API Gateway checks the caller’s IAM signature and routes all three methods to one Python function. Lambda sends the same review to Nova Micro with the same prompt and inference settings on both paths. What changes is when the client gets a response.
+**Follow the numbers in the diagram.** The numbers identify the arrows, so you can skip the branches that don’t apply to your request. A synchronous request takes **1 → 2 → 3**. A queued review takes **1 → 2 → 4** before the customer gets a receipt. The worker then follows **3 → 6** on success or **5** after repeated failures. To retrieve a saved summary, follow **1 → 2 → 6**.
+
+1. **Sign the request in CloudShell.** The Python client uses the current session’s temporary credentials to sign the HTTP request with AWS Signature Version 4 (SigV4). API Gateway checks the signature and the caller’s permission to invoke the route.
+2. **Choose the path in Lambda.** API Gateway passes the method and resource path to one Python function. The handler uses them to distinguish a request for an immediate summary, a new job or a lookup by ID.
+3. **Generate the summary in Amazon Bedrock.** Both paths call `Converse` with the same review, prompt and Nova Micro settings. On `POST /sync`, Lambda returns the summary directly to the caller. For a queued review, the worker takes the summary to step 6.
+4. **Queue the review and return a receipt.** On `POST /jobs`, Lambda creates a `jobId` and sends it with the review to the **Inbox** queue. Once SQS accepts the message, the client receives HTTP 202. Follow the **Poll** arrow back to Lambda for the second half of the trip. The event source mapping reads one message per invocation and runs up to two invocations at a time. Each valid review now follows step 3.
+5. **Isolate a failed review.** The test message marked `LAB_FAIL` triggers an exception before the model call. After each failed attempt, the message stays hidden until the 90-second visibility timeout expires. After three unsuccessful receives, SQS moves it to the **Failed** dead-letter queue on the next delivery attempt. The other reviews can finish in the meantime.
+6. **Save and retrieve the summary.** The worker writes the summary and `DONE` to the **Jobs** table in DynamoDB. When the dashboard calls `GET /jobs/{jobId}`, Lambda reads that item by ID. If the lookup returns `NO_RESULT`, the table has no summary for that ID. The job may still be running, may have failed or may never have existed.
 
 | Route | Lambda action | What the client receives |
 | --- | --- | --- |
@@ -18,7 +25,7 @@ API Gateway checks the caller’s IAM signature and routes all three methods to 
 | `POST /jobs` | Sends the review and a new job ID to Amazon SQS. | HTTP 202 with the ID after SQS accepts the message. |
 | `GET /jobs/{jobId}` | Reads the result by ID from DynamoDB. | HTTP 200 with `DONE` and the summary or `NO_RESULT` if the item is missing. |
 
-On the queued path, Lambda polls SQS and invokes the same function with one record at a time. The function calls Converse and writes the summary to DynamoDB. CloudShell measures how long the customer waits for confirmation and how long the support dashboard waits for a result.
+CloudShell measures both waits from the moment it submits the queued review. The first timer stops when the store can thank the customer. The second stops when the support team can read the summary.
 
 ## Hands-on lab
 
