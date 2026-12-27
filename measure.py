@@ -2,7 +2,7 @@
 import argparse
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+import uuid
 from pathlib import Path
 
 import boto3
@@ -39,9 +39,9 @@ def call(path, value=None):
     return response.json()
 
 
-def send(index):
+def send():
     start = clock()
-    result = call('/jobs', 'LAB_FAIL' if index == 0 else review)
+    result = call('/jobs', review)
     return result['jobId'], start, clock() - start
 
 
@@ -57,40 +57,45 @@ def run():
         start = clock()
         answer = call('/sync', review)
         print(f"POST /sync    200   {(clock()-start)*1000:.0f} ms   {answer['summary']}")
-    count = 1 if compare else 20
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        jobs = list(pool.map(send, range(1, count+1) if compare else range(count)))
-        pending = {key: start for key, start, _ in jobs}
-        print(f"POST /jobs    202   {count} accepted   mean ACK {sum(x[2] for x in jobs)*1000/count:.0f} ms")
-        if compare:
-            print('jobId:', jobs[0][0])
-        else:
-            Path('last-burst.json').write_text(json.dumps(list(pending)))
-            print('Deliberate failure:', jobs[0][0])
-        deadline = clock() + (60 if compare else 480)
-        previous = None
-        times = []
-        while clock() < deadline:
-            keys = list(pending)
-            for key, result in zip(keys, pool.map(lambda k: call('/jobs/'+k), keys)):
-                if result['status'] == 'DONE':
-                    times.append(clock()-pending.pop(key))
-                    if compare:
-                        print('GET /jobs/{jobId}   DONE  ', result['summary'])
-            state = (len(times), depth('QueueUrl'), depth('DeadLetterUrl'))
-            if state != previous:
-                print(f"Completed {state[0]}/{count}   visible ~{state[1]}   DLQ ~{state[2]}", flush=True)
-                previous = state
-            if not pending or (not compare and set(pending) == {jobs[0][0]} and state[2]):
-                print(f"Mean time to observed result: {1000*sum(times)/len(times):.0f} ms ({len(times)} results)")
-                return
-            time.sleep(0.4 if compare else 3 if len(pending)>1 else 10)
-        raise SystemExit('Timed out. Check the function logs and inspect the DLQ.')
+    count = 1 if compare else 19
+    if not compare:
+        failure = str(uuid.uuid4())
+        sqs.send_message(QueueUrl=cfg['QueueUrl'], MessageBody=json.dumps(
+            {'jobId': failure, 'review': 'LAB_FAIL'}))
+        print('Injected failure via SQS:', failure, flush=True)
+        Path('last-burst.json').write_text(json.dumps([failure]))
+    jobs = [send() for _ in range(count)]
+    pending = {key: start for key, start, _ in jobs}
+    print(f"POST /jobs    202   {count} accepted   mean ACK {sum(x[2] for x in jobs)*1000/count:.0f} ms")
+    if compare:
+        print('jobId:', jobs[0][0])
+    else:
+        Path('last-burst.json').write_text(json.dumps([failure] + list(pending)))
+        print(f'POST window: {clock()-jobs[0][1]:.2f} s')
+    deadline = clock() + (60 if compare else 180)
+    previous = None
+    times = []
+    while clock() < deadline:
+        keys = list(pending)
+        for key, result in zip(keys, map(lambda k: call('/jobs/'+k), keys)):
+            if result['status'] == 'DONE':
+                times.append(clock()-pending.pop(key))
+                if compare:
+                    print('GET /jobs/{jobId}   DONE  ', result['summary'])
+        state = (len(times), depth('QueueUrl'), depth('DeadLetterUrl'))
+        if state != previous:
+            print(f"Completed {state[0]}/{count}   visible ~{state[1]}   DLQ ~{state[2]}", flush=True)
+            previous = state
+        if not pending:
+            print(f"Mean time to observed result: {1000*sum(times)/len(times):.0f} ms ({len(times)} results)")
+            return
+        time.sleep(0.4 if compare else 3 if len(pending)>1 else 10)
+    raise SystemExit('Timed out. Check the function logs and inspect the DLQ.')
 
 
 if args.test == 'dlq':
     target = json.loads(Path('last-burst.json').read_text())[0]
-    for _ in range(6):
+    for _ in range(42):
         messages = sqs.receive_message(QueueUrl=cfg['DeadLetterUrl'], WaitTimeSeconds=3,
                                        VisibilityTimeout=5, MaxNumberOfMessages=10).get('Messages', [])
         for msg in messages:
@@ -99,6 +104,7 @@ if args.test == 'dlq':
                 print('Confirmed in DLQ:', job)
                 break
         else:
+            time.sleep(5)
             continue
         break
     else:
