@@ -1,207 +1,149 @@
-# Amazon Bedrock with SQS and Lambda: When is a review really done?
+# Bedrock Review Queue Lab
 
-**Higor Barbosa · AWS Certified Generative AI Developer – Professional · AIP-C01 · Task 2.4 · Skill 2.4.1**
+How much sooner can a customer leave the page if the store queues a review for processing? Send the same review to two endpoints, summarize it with Amazon Nova Micro, and measure when the client receives a receipt and when it can read the summary.
 
-A customer posts a review about a pair of headphones. The store wants to thank them immediately. The support team wants a one-line summary on its dashboard. Which of those two things needs to wait for Amazon Bedrock?
+**Time** 20–30 minutes including cleanup · **Region** us-east-1 · **Estimated cost** under US$1 for one short run
 
-In one run, the synchronous API returned the summary in **270 ms**. The queued API acknowledged the same review in **109 ms**. We saw the summary **676 ms** after submitting it. If you were building the dashboard, which of those numbers would you put on the screen?
+[CloudFormation template](lab.yaml) · [Python client](measure.py) · [Sample results](#5-compare-acceptance-and-completion-times) · [Cleanup](#7-clean-up-the-lab)
 
-[Run the lab](#1-deploy-from-aws-cloudshell) · [CloudFormation](lab.yaml) · [Python client](measure.py) · [Clean up](#6-delete-the-stack) · [Practice questions](#practice-questions)
+## Architecture
 
-Companion to [Architecting Amazon Bedrock Invocations: From Synchronous to Asynchronous at Enterprise Scale](https://builder.aws.com/content/3KJcNSa1362D1sPie9miSON4YrD/architecting-amazon-bedrock-invocations-from-synchronous-to-asynchronous-at-enterprise-scale). If you tried the [first-token lab](https://github.com/higorbarbosa/bedrock-first-token-lab), you measured when a reader could start reading. Here you will measure when a caller can leave and when the work is actually ready.
+![AWS CloudShell sends signed requests through API Gateway to Lambda. The queued path uses SQS, Amazon Bedrock and DynamoDB, with a separate dead-letter queue for failed reviews.](images/architecture.png)
 
-## Architecture: IAM-signed requests, bounded SQS consumption and result lookup
+API Gateway checks the caller’s IAM signature and routes all three methods to one Python function. Lambda sends the same review to Nova Micro with the same prompt and inference settings on both paths. What changes is when the client gets a response.
 
-![AWS CloudShell calls API Gateway. Lambda invokes Bedrock directly or queues a review. A worker writes the summary to DynamoDB. Repeated failures move to the dead-letter queue.](images/architecture.png)
+| Route | Lambda action | What the client receives |
+| --- | --- | --- |
+| `POST /sync` | Calls Bedrock Converse and waits for the model. | HTTP 200 with the complete summary. |
+| `POST /jobs` | Sends the review and a new job ID to Amazon SQS. | HTTP 202 with the ID after SQS accepts the message. |
+| `GET /jobs/{jobId}` | Reads the result by ID from DynamoDB. | HTTP 200 with `DONE` and the summary or `NO_RESULT` if the item is missing. |
 
-[Open the vector diagram](images/architecture.svg) · [View at full resolution](images/architecture.png)
+On the queued path, Lambda polls SQS and invokes the same function with one record at a time. The function calls Converse and writes the summary to DynamoDB. CloudShell measures how long the customer waits for confirmation and how long the support dashboard waits for a result.
 
-1. **Sign the request.** CloudShell uses your temporary AWS credentials to sign the request with SigV4. No API key goes into the repository.
-2. **Choose a route.** API Gateway checks IAM authorization and invokes one Lambda function. The function handles HTTP events and SQS records. Sharing code keeps the model and prompt identical.
-3. **Wait for a summary.** On `POST /sync`, Lambda calls Amazon Nova Micro through Bedrock Converse. A successful HTTP 200 includes the summary.
-4. **Accept a job.** On `POST /jobs`, Lambda creates a UUID, sends the review to a standard SQS queue and returns HTTP 202 with the ID. The Lambda event source mapping polls the queue. Each invocation gets one message, with up to two concurrent invocations from this mapping. Each worker still calls Converse synchronously. The queue makes the interaction asynchronous for the customer.
-5. **Isolate failures.** A synthetic review triggers an exception before inference. After three unsuccessful receives, the SQS redrive policy moves the message to the dead-letter queue (DLQ) on a subsequent delivery opportunity.
-6. **Check the result.** The worker saves the summary under its job ID in DynamoDB. `GET /jobs/{jobId}` performs a strongly consistent read. `NO_RESULT` means no summary exists yet. An unknown ID and a failed job also produce that response. The client checks the DLQ separately.
+## Hands-on lab
 
-## Before you start
+### 1. Check model access and permissions
 
-- [ ] Use an isolated AWS sandbox. Select **US East (N. Virginia)** in the console. The template targets **us-east-1**.
-- [ ] Confirm that you can invoke **Amazon Nova Micro** (`amazon.nova-micro-v1:0`) in this Region. Check the model catalog and your account's inference permissions before deploying.
-- [ ] Use a role allowed to create and delete this stack and its resources, including a Lambda execution role, pass that role, invoke the API with `execute-api:Invoke`, read CloudFormation outputs, get SQS attributes, send to the input queue and receive from the DLQ. Use synthetic reviews only. Anyone authorized to query this lab API can look up another job if they know its ID.
-- [ ] Open [AWS CloudShell](https://us-east-1.console.aws.amazon.com/cloudshell/home?region=us-east-1). Use the standard environment with internet access, Git, AWS CLI v2, Python 3, boto3 and requests. You can do this from your browser.
-- [ ] Allow about 15–25 minutes, including cleanup. Budget **under US$1** for one short run with the supplied inputs and immediate deletion. This is an estimate. Model tokens, API requests, queues, logs, database operations and Lambda execution can incur charges. Check [Bedrock pricing](https://aws.amazon.com/bedrock/pricing/) and your account quotas.
+In the AWS console, select **US East (N. Virginia)**. Open **Amazon Bedrock → Models**, search for **Nova Micro**, select the model, and check **In-Region**. Look for the model ID **amazon.nova-micro-v1:0**. Confirm your account can invoke this model in the Region before deploying.
 
-## 1. Deploy from AWS CloudShell
+**Permissions.** Use a sandbox role authorized to use CloudShell, manage this CloudFormation stack and its REST API, Lambda function, event source mapping, queues, DynamoDB table, log group and IAM role, and pass the execution role to Lambda. The caller also needs `execute-api:Invoke` for the three methods, `cloudformation:DescribeStacks`, `sqs:GetQueueAttributes` on both queues, `sqs:SendMessage` on the source queue and `sqs:ReceiveMessage` on the dead-letter queue. Review the execution role in the template before acknowledging CAPABILITY_IAM.
 
-Open the terminal icon in the AWS console. If a welcome dialog appears, choose **Close**. Check that the name `review-lab` is unused in CloudFormation. A deploy against an existing name could update another stack.
+**Estimated cost.** Budget less than US$1 for one comparison and one burst in us-east-1 with the supplied review and immediate cleanup. This estimate assumes a fresh stack and no previous messages. Repeated calls and retries can increase the cost.
 
-```bash
-export AWS_REGION=us-east-1
-export AWS_DEFAULT_REGION=us-east-1
-git clone https://github.com/higorbarbosa/bedrock-review-queue-lab.git
-cd bedrock-review-queue-lab
-python3 -c 'import boto3, requests'
-aws cloudformation deploy --template-file lab.yaml --stack-name review-lab --capabilities CAPABILITY_IAM --region us-east-1
-```
+| Component | Assumption for one run |
+| --- | --- |
+| [Amazon Bedrock](https://aws.amazon.com/bedrock/pricing/) | 21 short model calls if each valid review succeeds on the first attempt. |
+| [API Gateway](https://aws.amazon.com/api-gateway/pricing/) and [Lambda](https://aws.amazon.com/lambda/pricing/) | 21 signed POST requests, status checks and worker invocations. |
+| [SQS](https://aws.amazon.com/sqs/pricing/) and [DynamoDB](https://aws.amazon.com/dynamodb/pricing/on-demand/) | Two standard queues, 20 completed items and reads while the client polls. |
 
-If the imports fail, run `python3 -m pip install --user boto3 requests`. The template uses the AWS SAM transform with inline code. You can deploy it directly through CloudFormation. **CAPABILITY_IAM** acknowledges creation of an execution role. Open [lab.yaml](lab.yaml) and check the model ARN and the permissions on the two data stores before continuing.
+### 2. Deploy the Review API with AWS CloudFormation
 
-In **CloudFormation → Stacks → review-lab → Resources**, wait for **CREATE_COMPLETE**. Find the physical names for **Handler**, **Inbox**, **Failed** and **Jobs**. CloudFormation adds a suffix, so yours will differ.
+Download [lab.yaml](lab.yaml) using the **Download raw file** button. Find the two POST routes in the template. The synchronous route calls the model directly. The queued route returns the job ID after `SendMessage` succeeds.
 
-![CloudFormation resources in the review-lab stack](images/resources.jpg)
-
-*The stack creates the REST API, the queues and the event source mapping. Failed is the logical name of a queue. Its green CREATE_COMPLETE status means creation succeeded.*
-
-Open **Lambda → Functions → review-lab-Handler-…**. Look at the two sources on the left.
-
-![API Gateway and SQS triggers on the same function](images/triggers.jpg)
-
-*The three routes share a function with the SQS consumer. A synchronous request can still compete with queued work for account capacity.*
-
-Choose **Configuration → Triggers → SQS → Details**. Check these settings against the template.
-
-![Lambda SQS trigger details](images/mapping.jpg)
-
-*Batch size 1 isolates the failing record. Maximum concurrency 2 controls invocations from this queue.*
-
-| Field | Lab setting | What changes if you adjust it? |
-|---|---|---|
-| Batch size | 1 | With larger batches, an exception can cause successful neighbors to be retried unless you report partial batch failures. |
-| Maximum concurrency | 2 | Removing this setting allows the mapping to scale higher. Two workers can still exceed a token or request budget. |
-| Function timeout | 15 seconds | A slow invocation can time out. The client may still have enough time to receive an acknowledgement on the queued route. |
-| Visibility timeout | 90 seconds | A failed receive hides the message temporarily. Setting it too low risks overlapping deliveries. A longer value delays the next attempt. |
-| Maximum receives | 3 | Increasing it gives transient issues more chances and makes the failure experiment take longer. |
-
-## 2. Measure two different waits
-
-In the same CloudShell directory, run:
+Open **CloudShell** in us-east-1. Choose **Actions → Upload file**, select **lab.yaml**, and wait for the upload confirmation. Keep the same terminal open until cleanup. The command below generates a unique stack name. If creation fails, inspect the stack events before continuing.
 
 ```bash
-python3 measure.py compare
+export AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=""
+export STACK="review-lab-$(date +%s)"
+aws cloudformation validate-template --template-body file://lab.yaml --query Capabilities
+aws cloudformation deploy --stack-name "$STACK" --template-file lab.yaml --capabilities CAPABILITY_IAM
+aws cloudformation wait stack-create-complete --stack-name "$STACK"
 ```
 
-The client reads the endpoint from the stack outputs and signs each request. It submits the same fictional headphone review twice. Read the **status code** before comparing the milliseconds.
+Go to **CloudFormation → Stacks**, filter by the stack name, and check for **CREATE_COMPLETE**. Open **Resources** and locate **Handler**, **Inbox**, **Failed** and **Jobs**. Your stack name will have an additional numeric suffix.
 
-![CloudShell shows synchronous output, acknowledgement, job ID and the observed result](images/compare.jpg)
+![CloudFormation Resources shows the function, queues and event source mapping created for the lab.](images/resources.jpg)
 
-*The first call returns a sentence. The second returns a tracking ID. The GET request is where the client finally sees the queued summary.*
+### 3. Verify the Integration Before Testing
 
-| One run in us-east-1 | Elapsed from the start of that request | What the customer had |
-|---|---:|---|
-| POST /sync | 270 ms | A complete summary |
-| POST /jobs | 109 ms | An accepted job ID |
-| First observed DONE for that job | 676 ms | A complete summary, including time spent waiting and polling |
+Choose the physical ID of **Handler** to open Lambda. In **Function overview**, check that both API Gateway and SQS appear on the left.
 
-The customer got a receipt **161 ms earlier**. The dashboard saw the result **406 ms later**. Repeat the test and compare. Function initialization, queue polling, network trips and model latency vary. The synchronous call always goes first here, so a cold start can affect the comparison. These are observations from one pair of calls, not a service guarantee.
+![Lambda shows API Gateway and SQS as triggers for the same function.](images/triggers.jpg)
 
-## 3. Submit 20 messages and follow the backlog
+Choose **Configuration → Triggers**, expand **Details** for the SQS trigger, and check **Batch size** and **Maximum concurrency**.
 
-A store is running a promotion. Nineteen customers submit reviews while one malformed test record keeps failing. Can the dashboard show the valid summaries before operations resolves the bad record?
+![The enabled SQS trigger has a batch size of 1 and a maximum concurrency of 2.](images/mapping.jpg)
+
+With a batch size of **1**, a failed review returns to the queue on its own. Maximum concurrency **2** allows this mapping to invoke up to two workers at a time. The limit applies to the SQS trigger. Requests to the synchronous endpoint can still invoke the function separately.
+
+### 4. Measure Both Responses with Python
+
+Download [measure.py](measure.py) and upload it through **CloudShell → Actions → Upload file**. The script reads the stack outputs and signs each request with the current session credentials. Use only the supplied sample data.
+
+In the same CloudShell session, run the comparison once.
 
 ```bash
-python3 measure.py burst
+python3 measure.py compare --stack "$STACK"
 ```
 
-The client injects one message directly into **Inbox** with the marker `LAB_FAIL`. Then it sends 19 valid reviews through the API in quick succession, each with a new job ID. This separates the failure exercise from client-side HTTP errors. Save the printed failure ID. Keep `last-burst.json` in this directory until the next step.
+The client submits a review about a pair of headphones to the synchronous endpoint first. It then submits the same review to the queued endpoint and uses the returned job ID to look up the summary. Repeat the command to see how the timings change after the first invocation.
 
-![CloudShell showing acceptance and progressive completion of valid reviews](images/completed.jpg)
+![CloudShell shows the synchronous summary, the queued job ID and the summary returned by the status route.](images/compare.jpg)
 
-*The 19 POSTs took 1.15 seconds to submit. Their mean acknowledgement was 60 ms and the mean time to observe a completed summary was 5,732 ms.*
+### 5. Compare Acceptance and Completion Times
 
-Look at **11/19**. SQS already reported approximately zero visible messages. Eight results were still unobserved. Some messages can be in flight, the counters are approximate and the client checks each ID in turn. The next poll caught all 19. Polling adds delay, so the measured time includes more than inference.
+The synchronous timer stops when the client receives the summary. The acknowledgement timer stops when the client receives HTTP 202. The queued completion timer starts with the same POST and stops when the client observes `DONE`. It includes the time between status checks.
 
-Open **Amazon SQS → Queues**, filter by `review-lab` and refresh. **Messages available** counts visible messages approximately. **Messages in flight** includes received messages hidden by the visibility timeout. Avoid polling the source queue manually because it changes the receive count.
+| Request | Time to first response | Time to observed summary | First response body |
+| --- | ---: | ---: | --- |
+| Synchronous | 270 ms | 270 ms | Review summary |
+| Queued | 109 ms | 676 ms | Job ID |
 
-![Filtered SQS console with the source and dead-letter queues](images/queues.jpg)
+**Look at the queued request.** The customer could leave the page **161 ms earlier**, yet the support team saw the summary **406 ms later**. A dashboard that only tracks POST latency would miss the extra wait. These timings come from one CloudShell run. The model may finish between polls.
 
-*Inbox feeds Lambda. Failed holds exhausted messages. The screenshot includes earlier diagnostic runs, so check the job ID rather than assuming that a count belongs to your batch.*
-
-## 4. Prove which message failed
+To see what happens when several reviews arrive close together, run the following command. It sends one deliberate failure directly to SQS, then submits 19 valid reviews through API Gateway in quick succession. Save the failure ID and keep `last-burst.json` until you finish the next check.
 
 ```bash
-python3 measure.py dlq
+python3 measure.py burst --stack "$STACK"
 ```
 
-Leave the terminal open. Three 90-second visibility windows can take about four and a half minutes plus polling and backoff. The script reads the DLQ and compares the body to the saved UUID. It temporarily hides received messages for five seconds and leaves them in the queue. Run this only against the lab queues.
+![CloudShell shows 19 accepted reviews, a 1.15-second submission window and 19 completed summaries.](images/completed.jpg)
 
-![CloudShell matching the failed job ID to the message in the DLQ](images/dlq.jpg)
+In this run, the client received acknowledgements in **60 ms** on average. It observed the completed summaries in **5,732 ms** on average. The client starts checking results after the last submission and reads the IDs in sequence. The measurements include that delay.
 
-*Compare the identifier printed before submission with the one after redrive. A matching ID isolates the test failure even if the queue contains older messages.*
+Open **Amazon SQS → Queues**, filter by your stack name, and refresh the list. Compare **Messages available** with **Messages in flight**.
 
-## 5. Inspect a completed summary
+![The SQS console shows the source queue and the dead-letter queue filtered by stack name.](images/queues.jpg)
 
-Open **DynamoDB → Tables → review-lab-Jobs-… → Explore table items**. Choose **Scan** and **Run** for this small sandbox. Find a completed job and read its summary. The application itself uses a key lookup. A scan here is just a way to browse a few results.
+At **11/19**, the source queue reported approximately zero visible messages. Eight summaries were still missing from the client’s results. A worker can hold a message while it processes it, and the client may have another poll to make. SQS counts are approximate.
 
-![DynamoDB results showing jobId, status and summary](images/jobs.jpg)
+Open **DynamoDB → Tables**, select the **Jobs** table for your stack, and choose **Explore table items → Scan → Run**. Look for the job ID from step 4. The application reads one item by key. The console scan lets you compare several summaries from the same run.
 
-*The table contains successful jobs from several runs. The synchronous route returns its answer directly. The failing record raises an exception before calling Bedrock.*
+![DynamoDB shows a completed job with its ID, status and summary.](images/jobs.jpg)
 
-A standard queue can deliver the same message again. The handler looks for an existing result and uses a conditional write to protect the first stored summary. If the function fails after inference but before writing, another delivery may pay for inference again. A client repeating a POST also gets a fresh ID. For production, use a caller-supplied idempotency key, per-tenant access checks and explicit failure status with expiration.
-
-## 6. Delete the stack
-
-Run this even if a test stopped early. Deleting the stack removes the lab table, queues, API, function, execution role and managed log group. Save any results you need first.
+To find the failed review, run the following command from the same directory.
 
 ```bash
-aws cloudformation delete-stack --stack-name review-lab --region us-east-1
-aws cloudformation wait stack-delete-complete --stack-name review-lab --region us-east-1 && echo 'Stack deleted'
-rm -f last-burst.json
+python3 measure.py dlq --stack "$STACK"
 ```
 
-In CloudFormation, filter by **Deleted** and check **DELETE_COMPLETE**. If deletion fails, open **Events** and resolve the specific dependency before retrying.
+The worker raises an exception on `LAB_FAIL` before invoking Bedrock. The source queue hides the message for **90 seconds** after each receive. With **maxReceiveCount** set to **3**, allow about five minutes for redrive. Run the command again if the first check ends too soon.
 
-## Troubleshooting
+![CloudShell confirms the failed job ID in the dead-letter queue after the first check ended too early.](images/dlq.jpg)
 
-- **403 before you get a job ID:** Check the caller's API invocation permission, current CloudShell credentials, Region and stage. The queue can only buffer submissions that reach it. We encountered 403s during a concurrent submission test and used sequential signed requests for the recorded run. A partially accepted run can leave extra jobs in the stack.
-- **500 or 502 on /sync:** Open the function's CloudWatch logs. Check model availability, Bedrock permissions and throttling before sending more requests. An inference error in the worker can send valid reviews to the DLQ too.
-- **A result is missing:** Compare the IDs in the DLQ with the saved file. Check the SQS trigger and CloudWatch logs. Rerun the DLQ command after redrive if needed. A single DLQ count does not identify a job.
-- **Repeated load tests:** Each burst overwrites the local ID file. Finish the DLQ check first. Use a new sandbox stack for independent measurements.
+**Compare the two job IDs.** The DLQ already contained messages from earlier tests. The matching ID confirmed which review failed while all 19 valid reviews completed. The script reads messages without deleting them. A successful lookup in DynamoDB returns `DONE`. A missing item alone cannot tell you whether the job is waiting, failed or unknown.
 
-## How to interpret the experiment
+### 6. Troubleshoot the Results
 
-The queue is useful when callers can leave and a slower worker can catch up. If new jobs keep arriving faster than workers can drain them, increase capacity within model quotas or slow admissions. Watch the age of the oldest message alongside accepted jobs, finished jobs and failures. A fast acknowledgement alone can hide a growing backlog.
+| Symptom | What to check |
+| --- | --- |
+| HTTP 403 from API Gateway | Verify the active identity has `execute-api:Invoke` on the deployed stage. Check the Region and use the signed client. |
+| HTTP 502 or a failed invocation | Open the Lambda log group and check the model ID, regional access and invocation permissions. |
+| No visible messages but results are missing | Check messages in flight, the SQS trigger state, the function logs and the job IDs in the DLQ. |
+| No matching failure yet | Wait for redrive and rerun the DLQ command from the directory containing the latest `last-burst.json`. |
+| Bedrock throttles calls with two workers | Check request and token quotas. The concurrency limit controls active workers, not tokens per minute. |
 
-**One detail for the exam:** This is application-level asynchronous processing. A worker calls Converse for each review. You do not need native asynchronous model invocation to implement this pattern.
+### 7. Clean Up the Lab
 
-## Practice questions
+Check that the printed stack name matches the stack you created. Save your measurements first. CloudFormation removes the API, Lambda function, event source mapping, execution role, log group, both queues and the DynamoDB table.
 
-**1. A shopper can leave immediately, but the support dashboard needs a summary later. Which response should the application return?**
+```bash
+echo "$STACK"
+```
 
-<details><summary>Answer</summary>
+```bash
+aws cloudformation delete-stack --stack-name "$STACK"
+aws cloudformation wait stack-delete-complete --stack-name "$STACK" && echo STACK_REMOVED
+```
 
-Return 202 with a job ID after SendMessage succeeds. Give the dashboard a status endpoint. Returning 200 with the actual summary would require waiting for inference.
-</details>
-
-**2. The queue reports zero visible messages. Can you tell the manager all summaries are ready?**
-
-<details><summary>Answer</summary>
-
-Check completion by job ID. Received messages can be invisible while the worker processes them, and queue metrics are approximate.
-</details>
-
-**3. Two Lambda workers still receive Bedrock throttling errors. Why?**
-
-<details><summary>Answer</summary>
-
-Concurrency limits active invocations. Short calls can still exceed requests per minute, and longer prompts can exceed tokens per minute. Add quota-aware admission and bounded retries with backoff and jitter.
-</details>
-
-**4. Which DLQ receives a repeatedly failing SQS record?**
-
-<details><summary>Answer</summary>
-
-Configure redrive on the source queue. The event source mapping polls SQS and invokes the function synchronously. Lambda's asynchronous invocation DLQ applies to a different delivery mechanism.
-</details>
-
-**5. Would streaming solve the same problem for an interactive chat?**
-
-<details><summary>Answer</summary>
-
-Streaming lets the reader see partial output while the connection remains open. A queued job lets the client disconnect and retrieve a result later. Choose based on when the customer needs the first useful output.
-</details>
-
-## Takeaway
-
-The store can thank the customer once SQS accepts the review. The support dashboard needs a separate signal: a stored summary for the same job ID. Track acceptance latency and completion latency independently, and make sure a failed job has an owner.
-
-Further reading: [Lambda and SQS scaling](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-scaling.html) · [SQS dead-letter queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html) · [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+Confirm **STACK_REMOVED** and verify that the stack is absent from the active stacks list. Remove `last-burst.json` and the two uploaded lab files from CloudShell if you no longer need them. If deletion fails, check CloudFormation Events for the resource that remains.
