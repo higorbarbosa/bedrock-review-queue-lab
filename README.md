@@ -1,4 +1,4 @@
-# Bedrock Review Queue Lab
+# Hands-on | Comparing synchronous and queued inference with Amazon Bedrock, Amazon SQS and AWS Lambda
 
 How much sooner can a customer leave the page if the store queues a review for processing? Send the same review to two endpoints, summarize it with Amazon Nova Micro, and measure when the client receives a receipt and when it can read the summary.
 
