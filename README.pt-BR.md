@@ -2,7 +2,19 @@
 
 [English · guia completo com capturas](README.md)
 
-Uma API pode aceitar uma avaliação antes de terminar a análise. Vamos comparar o tempo de aceite com o tempo até o resultado e observar o que acontece quando o processamento falha.
+## Conhecendo a API de avaliações
+
+Quando alguém publica uma avaliação de produto, quer saber se a loja recebeu o comentário. Já a equipe que acompanha centenas de avaliações precisa de um resumo. Essas duas pessoas precisam esperar pelo mesmo resultado?
+
+A API deste laboratório oferece dois caminhos. Um mantém a chamada aberta enquanto o Nova Micro prepara o resumo. O outro coloca a avaliação em uma fila e devolve um protocolo para consultar o resultado depois.
+
+No CloudShell, vamos enviar a mesma avaliação pelas duas rotas. Compare o momento em que o cliente pode sair da página com o momento em que a equipe já pode ler o resumo.
+
+## Arquitetura da solução
+
+![Fluxo das chamadas na AWS](images/architecture.png)
+
+Na rota síncrona, a Lambda devolve o resumo na mesma chamada. Na outra rota, o SQS guarda a avaliação até que uma função processe o conteúdo e salve o resultado no DynamoDB.
 
 ## Conhecendo a estrutura do projeto
 
@@ -10,7 +22,9 @@ Uma API pode aceitar uma avaliação antes de terminar a análise. Vamos compara
 ├─ 📄 [lab.yaml](lab.yaml) — define os dois fluxos<br>
 └─ 📄 [measure.py](measure.py) — compara aceite e conclusão
 
-☁️ Criação na AWS · aws cloudformation deploy — API Gateway e Lambda recebem as chamadas. O SQS absorve picos, uma DLQ isola falhas e o DynamoDB registra o estado de cada tarefa.
+☁️ **O que vamos criar na AWS?**
+
+A implantação começa com `aws cloudformation deploy`. API Gateway e Lambda recebem as chamadas. O SQS absorve picos, uma DLQ isola falhas e o DynamoDB registra o estado de cada tarefa.
 
 ## 1. Prepare o CloudShell
 

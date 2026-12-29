@@ -2,7 +2,13 @@
 
 [Português do Brasil · guia rápido](README.pt-BR.md)
 
-How much sooner can a customer leave the page if the store queues a review for processing? Send the same review to two endpoints, summarize it with Amazon Nova Micro, and measure when the client receives a receipt and when it can read the summary.
+## Meet the review API
+
+A shopper who posts a product review wants to know the store received it. A team working through hundreds of reviews wants a summary. Do both people need to wait for the same result?
+
+Our review API offers two paths. One keeps the request open while Nova Micro writes the summary. The other queues the review and returns a receipt so the client can look up the result later.
+
+We’ll send the same review down both paths from CloudShell. Compare when the shopper can leave the page with when the team can read the summary.
 
 **Time** 20–30 minutes including cleanup · **Region** us-east-1 · **Estimated cost** under US$1 for one short run
 
@@ -39,7 +45,9 @@ CloudShell measures both waits from the moment it submits the queued review. The
 ├─ 📄 [`lab.yaml`](lab.yaml) — defines both request paths<br>
 └─ 📄 [`measure.py`](measure.py) — compares acceptance and completion
 
-☁️ **What gets created** · `aws cloudformation deploy` — API Gateway and Lambda handle requests. SQS buffers work, a DLQ isolates failures and DynamoDB stores job status.
+☁️ **What will we create on AWS?**
+
+Deployment starts with `aws cloudformation deploy`. API Gateway and Lambda handle requests. SQS buffers work, a DLQ isolates failures and DynamoDB stores job status.
 
 In the AWS console, select **US East (N. Virginia)**. Open **Amazon Bedrock → Models**, search for **Nova Micro**, select the model, and check **In-Region**. Look for the model ID **amazon.nova-micro-v1:0**. Confirm your account can invoke this model in the Region before deploying.
 
